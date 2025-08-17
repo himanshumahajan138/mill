@@ -1,128 +1,171 @@
 package webapp
-import scalatags.Text.all.*
+import scalasql.DbApi.Txn
+import scalasql.Sc
+import scalasql.SqliteDialect._
+import scalatags.Text.all._
 import scalatags.Text.tags2
 
-object WebApp extends cask.MainRoutes {
-  case class Todo(checked: Boolean, text: String)
+object WebApp extends cask.MainRoutes{
+  override def host: String = "0.0.0.0"     // listen on all IPv4 interfaces
+  override def port: Int = 9000            // change port from default 8080
+  val tmpDb = java.nio.file.Files.createTempDirectory("todo-cask-sqlite")
 
-  object Todo {
-    implicit def todoRW: upickle.default.ReadWriter[Todo] = upickle.default.macroRW[Todo]
-  }
-
-  var todos = Seq(
-    Todo(true, "Get started with Cask"),
-    Todo(false, "Profit!")
+  val sqliteDataSource = new org.sqlite.SQLiteDataSource()
+  sqliteDataSource.setUrl(s"jdbc:sqlite:$tmpDb/file.db")
+  lazy val sqliteClient = new scalasql.DbClient.DataSource(
+    sqliteDataSource,
+    config = new scalasql.Config {}
   )
 
-  @cask.post("/list/:state")
-  def list(state: String) = renderBody(state)
-
-  @cask.post("/add/:state")
-  def add(state: String, request: cask.Request) = {
-    todos = Seq(Todo(false, request.text())) ++ todos
-    renderBody(state)
-  }
-
-  @cask.post("/delete/:state/:index")
-  def delete(state: String, index: Int) = {
-    todos = todos.patch(index, Nil, 1)
-    renderBody(state)
-  }
-
-  @cask.post("/toggle/:state/:index")
-  def toggle(state: String, index: Int) = {
-    todos = todos.updated(index, todos(index).copy(checked = !todos(index).checked))
-    renderBody(state)
-  }
-
-  @cask.post("/clear-completed/:state")
-  def clearCompleted(state: String) = {
-    todos = todos.filter(!_.checked)
-    renderBody(state)
-  }
-
-  @cask.post("/toggle-all/:state")
-  def toggleAll(state: String) = {
-    val next = todos.filter(_.checked).size != 0
-    todos = todos.map(_.copy(checked = next))
-    renderBody(state)
-  }
-
-  def renderBody(state: String) /*: scalatags.Text.TypedTag[String] */ = {
-    val filteredTodos = state match {
-      case "all" => todos.zipWithIndex
-      case "active" => todos.zipWithIndex.filter(!_._1.checked)
-      case "completed" => todos.zipWithIndex.filter(_._1.checked)
+  class transactional extends cask.RawDecorator{
+    def wrapFunction(pctx: cask.Request, delegate: Delegate) = {
+      sqliteClient.transaction { txn =>
+        val res = delegate(Map("txn" -> txn))
+        if (res.isInstanceOf[cask.router.Result.Error]) txn.rollback()
+        res
+      }
     }
-    div(
-      header(
-        cls := "header",
+  }
+
+  case class Todo[T[_]](id: T[Int], checked: T[Boolean], text: T[String])
+  object Todo extends scalasql.Table[Todo]
+
+  sqliteClient.getAutoCommitClientConnection.updateRaw(
+    """CREATE TABLE todo (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  checked BOOLEAN,
+  text TEXT
+);
+
+INSERT INTO todo (checked, text) VALUES
+(1, 'Get started with Cask'),
+(0, 'Profit!');
+""".stripMargin
+  )
+
+  @transactional
+  @cask.post("/list/:state")
+  def list(state: String)(txn: Txn) = renderBody(state)(txn).render
+
+  @transactional
+  @cask.post("/add/:state")
+  def add(state: String, request: cask.Request)(implicit txn: Txn) = {
+    val body = request.text()
+    txn.run(Todo.insert.columns(_.checked := false, _.text := body))
+    renderBody(state).render
+  }
+
+  @transactional
+  @cask.post("/delete/:state/:index")
+  def delete(state: String, index: Int)(implicit txn: Txn) = {
+    txn.run(Todo.delete(_.id === index))
+    renderBody(state).render
+  }
+
+  @transactional
+  @cask.post("/toggle/:state/:index")
+  def toggle(state: String, index: Int)(implicit txn: Txn) = {
+    txn.run(Todo.update(_.id === index).set(p => p.checked := !p.checked))
+    renderBody(state).render
+  }
+
+  @transactional
+  @cask.post("/clear-completed/:state")
+  def clearCompleted(state: String)(implicit txn: Txn) = {
+    txn.run(Todo.delete(_.checked))
+    renderBody(state).render
+  }
+
+  @transactional
+  @cask.post("/toggle-all/:state")
+  def toggleAll(state: String)(implicit txn: Txn) = {
+    val next = txn.run(Todo.select.filter(_.checked).size) != 0
+    txn.run(Todo.update(_ => true).set(_.checked := !next))
+    renderBody(state).render
+  }
+
+  def renderBody(state: String)(implicit txn: Txn) = {
+    val filteredTodos = state match{
+      case "all" => txn.run(Todo.select).sortBy(-_.id)
+      case "active" => txn.run(Todo.select.filter(!_.checked)).sortBy(-_.id)
+      case "completed" => txn.run(Todo.select.filter(_.checked)).sortBy(-_.id)
+    }
+    frag(
+      header(cls := "header",
         h1("todos"),
         input(cls := "new-todo", placeholder := "What needs to be done?", autofocus := "")
       ),
-      tags2.section(
-        cls := "main",
+      tags2.section(cls := "main",
         input(
           id := "toggle-all",
           cls := "toggle-all",
           `type` := "checkbox",
-          if (todos.filter(_.checked).size != 0) checked else ()
+          if (txn.run(Todo.select.filter(_.checked).size !== 0)) checked else ()
         ),
-        label(`for` := "toggle-all", "Mark all as complete"),
-        ul(
-          cls := "todo-list",
-          for ((todo, index) <- filteredTodos) yield li(
+        label(`for` := "toggle-all","Mark all as complete"),
+        ul(cls := "todo-list",
+          for(todo <- filteredTodos) yield li(
             if (todo.checked) cls := "completed" else (),
-            div(
-              cls := "view",
+            div(cls := "view",
               input(
                 cls := "toggle",
                 `type` := "checkbox",
                 if (todo.checked) checked else (),
-                data("todo-index") := index
+                data("todo-index") := todo.id
               ),
               label(todo.text),
-              button(cls := "destroy", data("todo-index") := index)
+              button(cls := "destroy", data("todo-index") := todo.id)
             ),
             input(cls := "edit", value := todo.text)
           )
         )
       ),
-      footer(
-        cls := "footer",
-        span(cls := "todo-count", strong(todos.filter(!_.checked).size), " items left"),
-        ul(
-          cls := "filters",
-          li(cls := "todo-all", a(if (state == "all") cls := "selected" else (), "All")),
-          li(cls := "todo-active", a(if (state == "active") cls := "selected" else (), "Active")),
-          li(
-            cls := "todo-completed",
+      footer(cls := "footer",
+        span(cls := "todo-count",
+          strong(txn.run(Todo.select.filter(!_.checked).size).toInt),
+          " items left"
+        ),
+        ul(cls := "filters",
+          li(cls := "todo-all",
+            a(if (state == "all") cls := "selected" else (), "All")
+          ),
+          li(cls := "todo-active",
+            a(if (state == "active") cls := "selected" else (), "Active")
+          ),
+          li(cls := "todo-completed",
             a(if (state == "completed") cls := "selected" else (), "Completed")
           )
         ),
-        button(cls := "clear-completed", "Clear completed")
+        button(cls := "clear-completed","Clear completed")
       )
     )
   }
 
+  @transactional
   @cask.get("/")
-  def index() = {
+  def index()(implicit txn: Txn) = {
     doctype("html")(
-      html(
-        lang := "en",
+      html(lang := "en",
         head(
           meta(charset := "utf-8"),
           meta(name := "viewport", content := "width=device-width, initial-scale=1"),
           tags2.title("Template • TodoMVC"),
-          link(rel := "stylesheet", href := "/static/index.css")
+          link(
+            rel := "stylesheet",
+            href := "/webjars/todomvc-app-css/2.4.1/index.css"
+          )
+
         ),
         body(
           tags2.section(cls := "todoapp", renderBody("all")),
-          footer(
-            cls := "info",
+          footer(cls := "info",
             p("Double-click to edit a todo"),
-            p("Created by ", a(href := "http://todomvc.com", "Li Haoyi")),
-            p("Part of ", a(href := "http://todomvc.com", "TodoMVC"))
+            p("Created by ",
+              a(href := "http://todomvc.com","Li Haoyi")
+            ),
+            p("Part of ",
+              a(href := "http://todomvc.com","TodoMVC")
+            )
           ),
           script(src := "/static/main.js")
         )
@@ -130,6 +173,8 @@ object WebApp extends cask.MainRoutes {
     )
   }
 
+  @cask.staticResources("/webjars")
+  def webjars() = "META-INF/resources/webjars"
   @cask.staticResources("/static")
   def static() = "webapp"
 

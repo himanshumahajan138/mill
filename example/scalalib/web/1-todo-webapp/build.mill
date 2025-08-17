@@ -5,7 +5,10 @@ object `package` extends ScalaModule {
   def scalaVersion = "3.7.1"
   def mvnDeps = Seq(
     mvn"com.lihaoyi::cask:0.9.1",
-    mvn"com.lihaoyi::scalatags:0.13.1"
+    mvn"com.lihaoyi::scalatags:0.13.1",
+    mvn"org.xerial:sqlite-jdbc:3.42.0.0",
+    mvn"com.lihaoyi::scalasql:0.1.20",
+    mvn"org.webjars.npm:todomvc-app-css:2.4.1"
   )
 
   object test extends ScalaTests, TestModule.Utest {
@@ -22,8 +25,7 @@ object `package` extends ScalaModule {
 
 /** Usage
 
-> ./mill test
-+ webapp.WebAppTests.simpleRequest...
+> ./mill run
 
 > ./mill runBackground
 
